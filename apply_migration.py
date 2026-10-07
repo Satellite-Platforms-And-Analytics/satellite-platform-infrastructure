@@ -10,6 +10,8 @@ a migration you cannot read before it executes is one you are trusting
 rather than reviewing.
 
 DATABASE_URL comes from the ingestion repo's .env, or the environment.
+The endpoint actually used is printed before anything executes, and a
+migration through port 6543 is refused by default - see _with_port().
 """
 from __future__ import annotations
 
@@ -17,9 +19,36 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 
 HERE = Path(__file__).resolve().parent
 SCHEMA_DIR = HERE / "schema"
+
+
+def _with_port(url: str, port: "int | None") -> str:
+    """Rewrite the port, keeping credentials untouched.
+
+    WHY THIS LIVES HERE NOW
+    =======================
+    The endpoint used to be chosen by a PowerShell one-liner that read
+    .env with load_dotenv() and rewrote :6543 to :5432. On 2026-10-07 it
+    was run from THIS directory, which has no .env, so load_dotenv()
+    found nothing and the line died with KeyError before assigning
+    anything. This script then fell back to the ingestion repo's .env
+    and ran the migration on 6543 — while we believed we were on 5432 —
+    and a cancel on the transaction pooler got attributed to the session
+    pooler. Two failures read as one.
+
+    A choice that decides which database a migration hits does not
+    belong in a shell expression that can fail silently.
+    """
+    if port is None:
+        return url
+    u = urlparse(url)
+    netloc = u.netloc
+    at = netloc.rfind("@")
+    creds = netloc[:at + 1] if at >= 0 else ""
+    return urlunparse(u._replace(netloc=f"{creds}{u.hostname}:{port}"))
 
 
 def _load_database_url() -> str:
@@ -184,6 +213,11 @@ def main(argv=None) -> int:
                     help="Show the statements without running them")
     ap.add_argument("--self-test", action="store_true",
                     help="Check the statement splitter. No database needed.")
+    ap.add_argument("--port", type=int,
+                    help="Override the port in DATABASE_URL, e.g. --port 5432")
+    ap.add_argument("--allow-transaction-pooler", action="store_true",
+                    help="Apply through port 6543 anyway. See the refusal "
+                         "message for why you probably do not want this.")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -210,7 +244,30 @@ def main(argv=None) -> int:
 
     import psycopg2
 
-    conn = psycopg2.connect(_load_database_url())
+    url = _with_port(_load_database_url(), args.port)
+    u = urlparse(url)
+
+    # A migration that does not say where it is pointing lets one fault
+    # be read as two. The password is never printed.
+    print(f"endpoint: {u.hostname}:{u.port}  user={u.username}")
+
+    if u.port == 6543 and not args.allow_transaction_pooler:
+        sys.exit(
+            "\nRefusing to apply through port 6543.\n\n"
+            "6543 is the TRANSACTION pooler: a different backend per\n"
+            "statement. Session state does not survive it, so SET ROLE and\n"
+            "anything proving a privilege by becoming a role are\n"
+            "meaningless there, and a multi-statement DDL transaction is\n"
+            "the shape most likely to be cancelled mid-flight. Measured\n"
+            "2026-10-07 on this project: `SELECT 1` took 2.93s and\n"
+            "`to_regclass` 9.32s through 6543, against 0.40s and 0.05s\n"
+            "through 5432 — the same queries, ~180x.\n\n"
+            "Use the session pooler:\n"
+            f"    python apply_migration.py {args.migration} --port 5432\n\n"
+            "Override with --allow-transaction-pooler if you have a reason."
+        )
+
+    conn = psycopg2.connect(url)
     try:
         with conn:                      # one transaction, all or nothing
             with conn.cursor() as cur:
