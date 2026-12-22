@@ -55,6 +55,16 @@
 -- "everything anyone has said about this object" a single query, and
 -- the contract is what keeps the union honest.
 --
+-- A NOTE ON HOW THIS MIGRATION WAS FIRST VERIFIED, AND WRONGLY
+-- =============================================================
+-- The first version was checked against a test cluster whose
+-- satellite_attribution row had source_confidence NULL. A rule about
+-- "confidence without a basis" cannot fire on a NULL, so the check
+-- passed against data incapable of violating it, and the real
+-- database rejected the migration on its first run. The backfill
+-- below is the fix; the lesson is that a constraint is only verified
+-- by a row that could break it.
+--
 -- WHAT MAKES THIS A SPINE RATHER THAN A SUGGESTION
 -- ================================================
 -- A test — not this comment. tests/test_claim_contract.py reads the
@@ -122,6 +132,60 @@ ALTER TABLE satellite_attribution ADD CONSTRAINT attr_needs_basis CHECK (
     method NOT IN ('derived','inferred')
     OR (derivation_basis IS NOT NULL
         AND length(btrim(derivation_basis)) > 0));
+
+-- ---------- the rows that already exist ----------
+--
+-- FIRST ATTEMPT FAILED HERE, AND THE REASON IS WORTH KEEPING.
+--
+-- 028 was verified against a test cluster into which a
+-- satellite_attribution row had been inserted with source_confidence
+-- NULL. The confidence rule cannot fire on a NULL, so the check was
+-- proved against a row incapable of breaking it. Against the real
+-- database it aborted at once:
+--
+--     check constraint "attr_confidence" ... is violated by some row
+--
+-- seed_gcat writes GCAT_CONFIDENCE = 0.95 on every claim and
+-- seed_satcat writes 1.0, both without a basis, because until now
+-- there was no column to put one in.
+--
+-- THE REASONING EXISTS. IT IS JUST IN THE WRONG PLACE.
+--
+-- Both numbers are argued in code comments. That is exactly what the
+-- contract is for: a score's justification belongs in the row, where
+-- someone reading the claim can see it, not in a source file they
+-- would have to go and find. So these backfills do not invent a
+-- rationale - they move the one already written down.
+
+UPDATE satellite_attribution SET confidence_basis =
+    'Curated secondary catalogue joined exactly on NORAD catalogue '
+    'number. Not 1.0 because SATCAT wins where both supply a field; '
+    'not lower because an exact join carries none of the '
+    'false-positive risk that earns a name-matched source its '
+    'discount. Argued at seed_gcat.GCAT_CONFIDENCE; moved into the '
+    'row by 028.'
+WHERE source = 'gcat'
+  AND source_confidence IS NOT NULL
+  AND confidence_basis IS NULL;
+
+UPDATE satellite_attribution SET confidence_basis =
+    'Exact join on NORAD catalogue number against the primary '
+    'catalogue, with no name matching and therefore no false-positive '
+    'risk. Set at seed_satcat; moved into the row by 028.'
+WHERE source = 'celestrak_satcat'
+  AND source_confidence IS NOT NULL
+  AND confidence_basis IS NULL;
+
+-- Any other source: the number is kept and the ABSENCE of a stated
+-- reason is recorded as the reason. That is honest, greppable, and
+-- better than either discarding a score or inventing a justification
+-- for it (AD-052, AD-115).
+UPDATE satellite_attribution SET confidence_basis =
+    'Score recorded before 028 required a basis, by a seeder that '
+    'stated none. The number is kept and its lack of stated reasoning '
+    'is recorded rather than filled in.'
+WHERE source_confidence IS NOT NULL
+  AND confidence_basis IS NULL;
 
 ALTER TABLE satellite_attribution
     DROP CONSTRAINT IF EXISTS attr_confidence;
