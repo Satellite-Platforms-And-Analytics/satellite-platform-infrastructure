@@ -1,0 +1,66 @@
+-- ============================================================
+-- 023_satellites_by_country_public_read.sql — the grant 010 left off
+--
+-- HOW THIS WAS FOUND
+-- ==================
+-- 2026-12-21, by the /overview panel failing in the browser and saying
+-- what failed:
+--
+--     This panel is incomplete: permission denied for view
+--     satellites_by_country
+--
+-- The frontend route reads six relations and had been written by
+-- checking every COLUMN NAME against this schema and not one GRANT —
+-- in a repository carrying three separate migrations (003, 010, 022)
+-- about exactly that distinction. 022 is the same bug with the layers
+-- swapped: there, a policy without a grant; here, a view without one.
+--
+-- WHY THE GRANT WAS MISSING, WHICH IS NOT AN OVERSIGHT
+-- ====================================================
+-- 010 says it plainly: "No role holds SELECT on the views." That was
+-- true, deliberate, and correct at the time — 001 created three views
+-- that no audit had ever looked at, all owned by `postgres` at the
+-- default, and an owner-rights view returns rows row-level security
+-- would refuse the caller directly. 010 did not revoke anything from
+-- these views; it set `security_invoker = true` on them and left the
+-- grants alone, because nothing read them.
+--
+-- WHY THIS ONE IS SAFE TO GRANT, AND THE OTHER TWO ARE NOT
+-- ========================================================
+-- Because 010 already made it impossible for this grant to leak
+-- anything. With `security_invoker = true` the view reads with the
+-- CALLER's rights, so RLS and the base-table grants apply as written.
+-- `satellites_by_country` is a GROUP BY over `satellites` and
+-- `countries`, and anon has held SELECT on both since 002. This grant
+-- therefore exposes nothing anon could not already compute — it saves
+-- sending 18,000 rows to a browser to produce forty numbers, which is
+-- the same trade /api/organizations made when it chose a view over
+-- client-side counting.
+--
+-- **`ingestion_status` must stay ungranted, and this migration is not a
+-- precedent for it.** 010 spells out why: it selects `message` from
+-- `ingestion_log`, a table with RLS enabled and deliberately no policy,
+-- and that column carries exception text — a connection error contains
+-- the database host, a SQLAlchemy error can contain the failing
+-- statement. `security_invoker` makes that fail closed rather than leak,
+-- which is the protection working; it is not a reason to open it.
+-- `active_satellites` is likewise left alone: nothing reads it, and a
+-- grant nobody exercises is surface for no benefit.
+--
+-- WHAT THIS DOES NOT NEED
+-- =======================
+-- No policy. `test_db_privileges.py` requires every anon-readable
+-- relation with RLS to carry one, and that test filters to
+-- `relkind = 'r'` — tables. A `security_invoker` view has no RLS of its
+-- own by design; it inherits whatever the base tables enforce, which is
+-- the public-read policy `satellites` already carries for the globe.
+-- ============================================================
+
+GRANT SELECT ON satellites_by_country TO anon;
+
+-- Belt and braces, and cheap: 010 set this, and a later CREATE OR
+-- REPLACE VIEW that omitted the clause would silently turn the view
+-- back into an owner-rights one while this grant stayed in place. That
+-- combination is the only way this migration could become unsafe, so
+-- state it next to the grant that depends on it.
+ALTER VIEW satellites_by_country SET (security_invoker = true);
